@@ -1,0 +1,230 @@
+"""Serial protocol v2 for the LCD firmware (spi_lcd1 / spi_lcd2; huga_lcd also speaks it).
+
+Usable on its own from scripts:
+
+    from lcd_protocol import LcdLink
+    with LcdLink("/dev/cu.usbmodem1101") as lcd:   # waits for ARDUINO_READY
+        print(lcd.board)                            # "SPI1" or "SPI2" (or "HUGA")
+        lcd.fill(255)                               # whole screen white
+        lcd.show_image(img28x28, x=104, y=184, scale=4, bg_gray=255)
+
+Port names "SIM:SPI1" / "SIM:SPI2" open a software simulator instead of a
+real board (see lcd_sim.py), so the GUI can be tried without hardware.
+"""
+from __future__ import annotations
+
+import threading
+import time
+
+import numpy as np
+
+BAUD = 115200
+PROTOCOL_VERSION = 2
+LCD_W, LCD_H = 320, 480
+IMG = 28
+FLAG_OPAQUE = 0x01
+SIM_PORTS = ["SIM:SPI1", "SIM:SPI2"]
+
+
+class LcdError(RuntimeError):
+    pass
+
+
+# ----------------------------- packets -------------------------------
+def check_geometry(x: int, y: int, scale: int) -> None:
+    if not 1 <= scale <= 8:
+        raise LcdError(f"scale must be 1..8 (got {scale})")
+    if x < 0 or y < 0 or x + IMG * scale > LCD_W or y + IMG * scale > LCD_H:
+        raise LcdError(f"image at ({x},{y}) scale {scale} goes off the {LCD_W}x{LCD_H} screen")
+
+
+def _pixels(image) -> bytes:
+    arr = np.asarray(image)
+    if arr.shape != (IMG, IMG):
+        raise LcdError(f"expected a 28x28 image, got {arr.shape}")
+    return np.clip(arr, 0, 255).astype(np.uint8).tobytes()
+
+
+def _u16(v: int) -> bytes:
+    return int(v).to_bytes(2, "big")
+
+
+def build_mn(frame_id, image, x, y, scale) -> bytes:
+    """Original v1 packet: zero pixels are not drawn."""
+    check_geometry(x, y, scale)
+    return b"MN" + _u16(frame_id) + _u16(x) + _u16(y) + bytes([scale]) + _pixels(image)
+
+
+def build_im(frame_id, image, x, y, scale, opaque=True, bg_gray=0) -> bytes:
+    check_geometry(x, y, scale)
+    flags = FLAG_OPAQUE if opaque else 0
+    return (b"IM" + _u16(frame_id) + _u16(x) + _u16(y)
+            + bytes([scale, flags, int(bg_gray) & 0xFF]) + _pixels(image))
+
+
+def build_fl(frame_id, gray) -> bytes:
+    return b"FL" + _u16(frame_id) + bytes([int(gray) & 0xFF])
+
+
+# ------------------------------ ports --------------------------------
+def pyserial_available() -> bool:
+    try:
+        import serial  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+def serial_ports():
+    """All serial ports pyserial can see (empty if pyserial is missing)."""
+    try:
+        from serial.tools import list_ports
+    except ImportError:
+        return []
+    return sorted(list_ports.comports(), key=lambda p: p.device)
+
+
+def candidate_ports() -> list[str]:
+    """USB serial ports (Arduinos, CH340 clones...). Skips Bluetooth etc."""
+    return [p.device for p in serial_ports() if p.vid is not None]
+
+
+# ------------------------------ link ---------------------------------
+class LcdLink:
+    """One connection to one LCD Arduino. Methods block until the board replies."""
+
+    def __init__(self, port: str, baud: int = BAUD, log=None):
+        self.port = port
+        self.baud = baud
+        self.log = log or (lambda msg: None)
+        self.ser = None
+        self.board: str | None = None
+        self.version: int | None = None
+        self._frame = 0
+
+    # context manager -------------------------------------------------
+    def __enter__(self):
+        return self.open()
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def open(self, ready_timeout: float = 20.0) -> "LcdLink":
+        if self.port.upper().startswith("SIM:"):
+            from lcd_sim import SimulatedBoard
+            self.ser = SimulatedBoard(self.port[4:])
+        else:
+            try:
+                import serial
+            except ImportError as exc:
+                raise LcdError("pyserial is not installed: run  pip install pyserial") from exc
+            # Opening the port resets the Mega; its setup() then prints ARDUINO_READY.
+            self.ser = serial.Serial(self.port, self.baud, timeout=0.2, write_timeout=10)
+        try:
+            self._wait(lambda l: l == "ARDUINO_READY", ready_timeout,
+                       "ARDUINO_READY (is the sketch uploaded? is the Serial Monitor closed?)")
+            self.board, self.version = self.ping()
+        except Exception:
+            self.close()
+            raise
+        return self
+
+    def close(self) -> None:
+        if self.ser is not None:
+            try:
+                self.ser.close()
+            except Exception:
+                pass
+            self.ser = None
+
+    @property
+    def is_open(self) -> bool:
+        return self.ser is not None
+
+    # commands ---------------------------------------------------------
+    def ping(self, timeout: float = 3.0):
+        self._write(b"PING\n")
+        try:
+            line = self._wait(lambda l: l.startswith("PONG,"), timeout, "PONG")
+        except LcdError as exc:
+            raise LcdError(f"{self.port}: no reply to PING - board is probably running the "
+                           f"old v1 sketch; upload firmware/huga_lcd or firmware/spi_lcd") from exc
+        parts = line.split(",")
+        board = parts[1] if len(parts) > 1 else "?"
+        version = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
+        if version < PROTOCOL_VERSION:
+            raise LcdError(f"{self.port}: firmware v{version}, need v{PROTOCOL_VERSION}")
+        return board, version
+
+    def fill(self, gray: int, timeout: float = 30.0) -> float:
+        """Fill the whole screen with one gray level. Returns seconds taken."""
+        fid = self._next_id()
+        return self._transact(build_fl(fid, gray), fid, timeout)
+
+    def show_image(self, image, x, y, scale, opaque=True, bg_gray=0, timeout=30.0) -> float:
+        """Draw a 28x28 image. Returns seconds taken."""
+        fid = self._next_id()
+        return self._transact(build_im(fid, image, x, y, scale, opaque, bg_gray), fid, timeout)
+
+    # internals --------------------------------------------------------
+    def _next_id(self) -> int:
+        self._frame = self._frame % 65535 + 1
+        return self._frame
+
+    def _write(self, data: bytes) -> None:
+        if self.ser is None:
+            raise LcdError(f"{self.port}: not open")
+        self.ser.write(data)
+        self.ser.flush()
+
+    def _transact(self, packet: bytes, fid: int, timeout: float) -> float:
+        t0 = time.monotonic()
+        self._write(packet)
+        self._wait(lambda l: l == f"DISPLAYED,{fid}", timeout, f"DISPLAYED,{fid}",
+                   fail=lambda l: l.startswith("ERROR,") and l.endswith(f",{fid}"))
+        return time.monotonic() - t0
+
+    def _wait(self, ok, timeout, what, fail=None) -> str:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self.ser is None:
+                raise LcdError(f"{self.port}: closed")
+            raw = self.ser.readline()
+            if not raw:
+                continue
+            line = raw.decode("ascii", errors="replace").strip()
+            if not line:
+                continue
+            if ok(line):
+                return line
+            if fail is not None and fail(line):
+                raise LcdError(f"{self.port}: {line}")
+            self.log(f"<- {line}")
+        raise LcdError(f"{self.port}: timed out waiting for {what}")
+
+
+def probe_ports(ports, log=None, ready_timeout: float = 15.0) -> list[LcdLink]:
+    """Open every port in parallel and return the ones that answer as v2 boards.
+
+    The returned links are left open (opening resets the board, so we keep them).
+    """
+    log = log or (lambda msg: None)
+    found, lock = [], threading.Lock()
+
+    def probe(port):
+        link = LcdLink(port)
+        try:
+            link.open(ready_timeout=ready_timeout)
+        except Exception as exc:
+            log(f"{port}: {exc}")
+            return
+        log(f"{port}: found {link.board} v{link.version}")
+        with lock:
+            found.append(link)
+
+    threads = [threading.Thread(target=probe, args=(p,), daemon=True) for p in ports]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    return found
