@@ -23,7 +23,7 @@ from PIL import Image, ImageTk
 
 import render
 from lcd_protocol import (IMG, LCD_H, LCD_W, SIM_PORTS, LcdError, LcdLink, candidate_ports,
-                          probe_ports, pyserial_available, serial_ports)
+                          probe_ports, pyserial_available, serial_ports, side_for)
 
 PV = 0.75                      # preview pixels per LCD pixel
 SCREENS = ("LCD1", "LCD2")
@@ -32,9 +32,11 @@ PLANE = {"LCD1": "Image plane", "LCD2": "Fourier plane"}   # role of each LCD in
 ASSIGN_CHOICES = ("LCD1", "LCD2", "None")
 SOURCE_MODES = ("MNIST digit", "Font digit", "Pinhole", "Ring", "Solid", "File")
 AUTO_SEND_DELAY_MS = 300
+SCALE_MIN = 1.0                                   # below 1, source pixels would be dropped
+SCALE_MAX = int(min(LCD_W, LCD_H) / IMG * 100) / 100   # largest that fits the 320 px width (11.42)
 OK_COLOR, WARN_COLOR, ERR_COLOR, DIM_COLOR = "#1a7f37", "#b35900", "#c62828", "#777777"
 
-Geometry = namedtuple("Geometry", "x y scale bg opaque")
+Geometry = namedtuple("Geometry", "x y scale side bg opaque")   # side = on-screen px
 
 
 def gray_hex(g: int) -> str:
@@ -355,10 +357,14 @@ class ScreenPanel(ttk.LabelFrame):
 
         pos = ttk.Frame(self)
         pos.pack(fill="x")
-        for label, var, hi in (("X", self.x, LCD_W), ("Y", self.y, LCD_H), ("Scale", self.scale, 8)):
+        for label, var, lo, hi, inc, fmt in (("X", self.x, 0, LCD_W, 1, "%.0f"),
+                                             ("Y", self.y, 0, LCD_H, 1, "%.0f"),
+                                             ("Scale", self.scale, SCALE_MIN, SCALE_MAX, 0.1,
+                                              "%.2f")):
             ttk.Label(pos, text=label).pack(side="left")
-            ttk.Spinbox(pos, textvariable=var, from_=1 if label == "Scale" else 0, to=hi,
-                        width=4, format="%.0f").pack(side="left", padx=(2, 6))
+            ttk.Spinbox(pos, textvariable=var, from_=lo, to=hi, increment=inc,
+                        width=5 if label == "Scale" else 4, format=fmt).pack(
+                side="left", padx=(2, 6))
         ttk.Button(pos, text="Centre", width=7, command=self.center).pack(side="left")
 
         bgf = ttk.Frame(self)
@@ -378,16 +384,16 @@ class ScreenPanel(ttk.LabelFrame):
 
     # ---- geometry ----------------------------------------------------
     def geometry(self) -> Geometry:
-        s = min(max(parse_int(self.scale, 1), 1), 8)
-        side = IMG * s
+        s = round(min(max(parse_float(self.scale, 1.0), SCALE_MIN), SCALE_MAX), 2)
+        side = side_for(s)
         x = min(max(parse_int(self.x), 0), LCD_W - side)
         y = min(max(parse_int(self.y), 0), LCD_H - side)
         bg = 255 if self.bg.get() == "white" else 0
-        return Geometry(x, y, s, bg, not self.transparent.get())
+        return Geometry(x, y, s, side, bg, not self.transparent.get())
 
     def set_position(self, x, y, scale=None) -> None:
-        if scale is not None and str(scale) != self.scale.get():
-            self.scale.set(str(scale))
+        if scale is not None and parse_float(self.scale, None) != scale:
+            self.scale.set(f"{scale:g}")
         if str(x) != self.x.get():
             self.x.set(str(x))
         if str(y) != self.y.get():
@@ -396,22 +402,24 @@ class ScreenPanel(ttk.LabelFrame):
     def _position_changed(self) -> None:
         # Clamp only complete numbers so typing isn't fought mid-entry.
         try:
-            raw = tuple(int(float(v.get())) for v in (self.x, self.y, self.scale))
+            raw = (int(float(self.x.get())), int(float(self.y.get())), float(self.scale.get()))
         except ValueError:
             return
         g = self.geometry()
-        if (g.x, g.y, g.scale) != raw:
-            self.set_position(g.x, g.y, g.scale)      # re-enters with valid values
+        # Scale is not rewritten here (that would fight half-typed values);
+        # geometry() clamps it and the "Showing" line shows the size actually used.
+        if (g.x, g.y) != raw[:2]:
+            self.set_position(g.x, g.y)               # re-enters with valid values
             return
         self.app.position_changed(self.screen)
 
     def center(self) -> None:
-        s = self.geometry().scale
-        self.set_position((LCD_W - IMG * s) // 2, (LCD_H - IMG * s) // 2)
+        side = self.geometry().side
+        self.set_position((LCD_W - side) // 2, (LCD_H - side) // 2)
 
     def _on_press(self, event) -> None:
         g = self.geometry()
-        side = IMG * g.scale
+        side = g.side
         lx, ly = event.x / PV, event.y / PV
         if g.x <= lx < g.x + side and g.y <= ly < g.y + side:
             self._drag = (lx - g.x, ly - g.y)
@@ -424,7 +432,7 @@ class ScreenPanel(ttk.LabelFrame):
             self._move_to(event.x / PV, event.y / PV)
 
     def _move_to(self, lx, ly) -> None:
-        side = IMG * self.geometry().scale
+        side = self.geometry().side
         x = int(round(min(max(lx - self._drag[0], 0), LCD_W - side)))
         y = int(round(min(max(ly - self._drag[1], 0), LCD_H - side)))
         self.set_position(x, y)
@@ -449,7 +457,7 @@ class ScreenPanel(ttk.LabelFrame):
         arr = content.array
         if not g.opaque:
             arr = np.where(arr == 0, g.bg, arr).astype(np.uint8)
-        side = max(1, int(round(IMG * g.scale * PV)))
+        side = max(1, int(round(g.side * PV)))
         self._photo = ImageTk.PhotoImage(Image.fromarray(arr).resize((side, side),
                                                                      render._RS.NEAREST))
         px, py = g.x * PV, g.y * PV
@@ -457,7 +465,7 @@ class ScreenPanel(ttk.LabelFrame):
         cv.create_rectangle(px - 1, py - 1, px + side, py + side, outline="#2f9bff", dash=(3, 2))
         self.showing.configure(
             text=f"Showing: {source_title} – {content.label}   "
-                 f"({g.x},{g.y}) ×{g.scale} = {IMG * g.scale}px")
+                 f"({g.x},{g.y}) ×{g.scale:g} = {g.side}px")
 
     def set_conn_status(self, text, color) -> None:
         self.conn_status.configure(text=text, foreground=color)
@@ -586,7 +594,7 @@ class App(tk.Tk):
             return ("none", g.bg)
         if c.kind == "solid":
             return ("solid", c.gray)
-        return ("image", c.key, g.x, g.y, g.scale, g.bg, g.opaque)
+        return ("image", c.key, g.x, g.y, g.side, g.bg, g.opaque)
 
     def refresh_screen(self, screen) -> None:
         src = self.source_for(screen)
@@ -828,7 +836,7 @@ class App(tk.Tk):
             steps.append(lambda: link.show_image(content.array, g.x, g.y, g.scale,
                                                  opaque=g.opaque, bg_gray=g.bg))
             new_bg = g.bg
-            what = f"{content.label} at ({g.x},{g.y}) ×{g.scale}"
+            what = f"{content.label} at ({g.x},{g.y}) ×{g.scale:g} ({g.side}px)"
 
         def job():
             t0 = time.monotonic()

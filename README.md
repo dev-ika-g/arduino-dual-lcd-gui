@@ -58,14 +58,15 @@ Bring-up test for a single board, before using the GUI:
 python lcd_test.py /dev/cu.usbmodemXXXX     # or SIM:SPI1
 ```
 
-## Protocol v2 (both boards)
+## Protocol v3 (both boards)
 
 | Packet | Bytes | Effect |
 |---|---|---|
 | `MN` | id:u16 x:u16 y:u16 scale:u8 + 784 px | original v1 image; zero pixels not drawn |
 | `IM` | id:u16 x:u16 y:u16 scale:u8 flags:u8 bg:u8 + 784 px | image; flags bit0 = draw zeros; bg = erase colour |
+| `IS` | id:u16 x:u16 y:u16 side:u16 flags:u8 bg:u8 + 784 px | like `IM` but drawn side×side px, so any scale (3.5 → 98 px); used by the GUI |
 | `FL` | id:u16 gray:u8 | fill the whole screen |
-| `PING\n` | text | `PONG,<SPI1 or SPI2>,2` |
+| `PING\n` | text | `PONG,<SPI1 or SPI2>,3` |
 | `NEXT,<id>\n` | text | `NEXT_OK,<id>` (keeps the old pinhole script working) |
 
 Replies: `ARDUINO_READY`, `DISPLAYED,<id>`, `ERROR,<reason>[,<id>]`. The board accepts the

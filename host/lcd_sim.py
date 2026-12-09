@@ -1,4 +1,4 @@
-"""Software stand-in for an LCD Arduino running protocol v2.
+"""Software stand-in for an LCD Arduino running protocol v3.
 
 Used when the GUI port is "SIM:SPI1" or "SIM:SPI2". It parses the same
 packets as the firmware, keeps a 480x320 grayscale framebuffer
@@ -12,7 +12,7 @@ import time
 import numpy as np
 
 W, H, IMG = 320, 480, 28
-PACKET_LEN = {b"MN": 2 + 7 + 784, b"IM": 2 + 9 + 784, b"FL": 2 + 3}
+PACKET_LEN = {b"MN": 2 + 7 + 784, b"IM": 2 + 9 + 784, b"IS": 2 + 10 + 784, b"FL": 2 + 3}
 
 
 class SimulatedBoard:
@@ -22,7 +22,7 @@ class SimulatedBoard:
         self.screen = np.zeros((H, W), np.uint8)
         self.frame_id = 0
         self.bg = 0
-        self.old = None            # (x, y, scale) of the previous image
+        self.old = None            # (x, y, side) of the previous image
         self._rx = bytearray()
         self._out: "queue.Queue[str]" = queue.Queue()
         self._out.put("ARDUINO_READY")
@@ -75,7 +75,7 @@ class SimulatedBoard:
 
     def _text(self, line: str) -> None:
         if line == "PING":
-            self._out.put(f"PONG,{self.name},2")
+            self._out.put(f"PONG,{self.name},3")
         elif line.startswith("NEXT,"):
             ok = line[5:].isdigit() and int(line[5:]) == self.frame_id
             self._out.put(f"NEXT_OK,{self.frame_id}" if ok else "ERROR,BAD_NEXT_ID")
@@ -91,21 +91,26 @@ class SimulatedBoard:
             self.frame_id = fid
             self._out.put(f"DISPLAYED,{fid}")
             return
-        x, y, s = int.from_bytes(p[2:4], "big"), int.from_bytes(p[4:6], "big"), p[6]
-        if header == b"IM":
-            opaque, bg, pix = bool(p[7] & 1), p[8], p[9:]
+        x, y = int.from_bytes(p[2:4], "big"), int.from_bytes(p[4:6], "big")
+        if header == b"IS":
+            s = int.from_bytes(p[6:8], "big")
+            opaque, bg, pix = bool(p[8] & 1), p[9], p[10:]
+        elif header == b"IM":
+            s, opaque, bg, pix = IMG * p[6], bool(p[7] & 1), p[8], p[9:]
         else:
-            opaque, bg, pix = False, self.bg, p[7:]
-        if not (1 <= s <= 8 and x + IMG * s <= W and y + IMG * s <= H):
+            s, opaque, bg, pix = IMG * p[6], False, self.bg, p[7:]
+        if not (1 <= s and x + s <= W and y + s <= H):
             self._out.put(f"ERROR,BAD_GEOMETRY,{fid}")
             return
         self.bg = bg
         if self.old is not None and not (opaque and self.old == (x, y, s)):
             ox, oy, os_ = self.old
-            self.screen[oy:oy + IMG * os_, ox:ox + IMG * os_] = bg
+            self.screen[oy:oy + os_, ox:ox + os_] = bg
         img = np.frombuffer(pix, np.uint8).reshape(IMG, IMG)
-        big = np.kron(img, np.ones((s, s), np.uint8))
-        region = self.screen[y:y + IMG * s, x:x + IMG * s]
+        # Same pixel edges as the firmware: source pixel i spans i*s//28 .. (i+1)*s//28.
+        widths = np.diff(np.arange(IMG + 1) * s // IMG)
+        big = np.repeat(np.repeat(img, widths, axis=0), widths, axis=1)
+        region = self.screen[y:y + s, x:x + s]
         if opaque:
             region[:] = big
         else:

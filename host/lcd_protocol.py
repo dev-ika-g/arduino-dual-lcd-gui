@@ -1,4 +1,4 @@
-"""Serial protocol v2 for the LCD firmware (spi_lcd1 / spi_lcd2; huga_lcd also speaks it).
+"""Serial protocol v3 for the LCD firmware (spi_lcd1_image / spi_lcd2_fourier).
 
 Usable on its own from scripts:
 
@@ -6,7 +6,7 @@ Usable on its own from scripts:
     with LcdLink("/dev/cu.usbmodem1101") as lcd:   # waits for ARDUINO_READY
         print(lcd.board)                            # "SPI1" or "SPI2" (or "HUGA")
         lcd.fill(255)                               # whole screen white
-        lcd.show_image(img28x28, x=104, y=184, scale=4, bg_gray=255)
+        lcd.show_image(img28x28, x=104, y=184, scale=3.5, bg_gray=255)
 
 Port names "SIM:SPI1" / "SIM:SPI2" open a software simulator instead of a
 real board (see lcd_sim.py), so the GUI can be tried without hardware.
@@ -19,7 +19,7 @@ import time
 import numpy as np
 
 BAUD = 115200
-PROTOCOL_VERSION = 2
+PROTOCOL_VERSION = 3
 LCD_W, LCD_H = 320, 480
 IMG = 28
 FLAG_OPAQUE = 0x01
@@ -31,11 +31,16 @@ class LcdError(RuntimeError):
 
 
 # ----------------------------- packets -------------------------------
-def check_geometry(x: int, y: int, scale: int) -> None:
-    if not 1 <= scale <= 8:
-        raise LcdError(f"scale must be 1..8 (got {scale})")
-    if x < 0 or y < 0 or x + IMG * scale > LCD_W or y + IMG * scale > LCD_H:
-        raise LcdError(f"image at ({x},{y}) scale {scale} goes off the {LCD_W}x{LCD_H} screen")
+def side_for(scale: float) -> int:
+    """On-screen size in LCD pixels of a 28x28 image drawn at `scale` (may be fractional)."""
+    return max(1, int(round(IMG * scale)))
+
+
+def check_geometry(x: int, y: int, side: int) -> None:
+    if side < 1:
+        raise LcdError(f"image size must be at least 1 px (got {side})")
+    if x < 0 or y < 0 or x + side > LCD_W or y + side > LCD_H:
+        raise LcdError(f"{side}px image at ({x},{y}) goes off the {LCD_W}x{LCD_H} screen")
 
 
 def _pixels(image) -> bytes:
@@ -50,16 +55,25 @@ def _u16(v: int) -> bytes:
 
 
 def build_mn(frame_id, image, x, y, scale) -> bytes:
-    """Original v1 packet: zero pixels are not drawn."""
-    check_geometry(x, y, scale)
+    """Original v1 packet: zero pixels are not drawn. Whole-number scale only."""
+    check_geometry(x, y, IMG * scale)
     return b"MN" + _u16(frame_id) + _u16(x) + _u16(y) + bytes([scale]) + _pixels(image)
 
 
 def build_im(frame_id, image, x, y, scale, opaque=True, bg_gray=0) -> bytes:
-    check_geometry(x, y, scale)
+    """v2 packet, whole-number scale only."""
+    check_geometry(x, y, IMG * scale)
     flags = FLAG_OPAQUE if opaque else 0
     return (b"IM" + _u16(frame_id) + _u16(x) + _u16(y)
             + bytes([scale, flags, int(bg_gray) & 0xFF]) + _pixels(image))
+
+
+def build_is(frame_id, image, x, y, side, opaque=True, bg_gray=0) -> bytes:
+    """v3 packet: draw the 28x28 image as side x side LCD pixels (any size)."""
+    check_geometry(x, y, side)
+    flags = FLAG_OPAQUE if opaque else 0
+    return (b"IS" + _u16(frame_id) + _u16(x) + _u16(y) + _u16(side)
+            + bytes([flags, int(bg_gray) & 0xFF]) + _pixels(image))
 
 
 def build_fl(frame_id, gray) -> bytes:
@@ -148,12 +162,13 @@ class LcdLink:
             line = self._wait(lambda l: l.startswith("PONG,"), timeout, "PONG")
         except LcdError as exc:
             raise LcdError(f"{self.port}: no reply to PING - board is probably running the "
-                           f"old v1 sketch; upload firmware/spi_lcd1 or firmware/spi_lcd2") from exc
+                           f"old v1 sketch; upload firmware/spi_lcd1_image or spi_lcd2_fourier") from exc
         parts = line.split(",")
         board = parts[1] if len(parts) > 1 else "?"
         version = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
         if version < PROTOCOL_VERSION:
-            raise LcdError(f"{self.port}: firmware v{version}, need v{PROTOCOL_VERSION}")
+            raise LcdError(f"{self.port}: firmware v{version}, need v{PROTOCOL_VERSION} - "
+                           f"re-upload spi_lcd1_image / spi_lcd2_fourier")
         return board, version
 
     def fill(self, gray: int, timeout: float = 30.0) -> float:
@@ -162,9 +177,10 @@ class LcdLink:
         return self._transact(build_fl(fid, gray), fid, timeout)
 
     def show_image(self, image, x, y, scale, opaque=True, bg_gray=0, timeout=30.0) -> float:
-        """Draw a 28x28 image. Returns seconds taken."""
+        """Draw a 28x28 image at any scale (e.g. 3.5). Returns seconds taken."""
         fid = self._next_id()
-        return self._transact(build_im(fid, image, x, y, scale, opaque, bg_gray), fid, timeout)
+        packet = build_is(fid, image, x, y, side_for(scale), opaque, bg_gray)
+        return self._transact(packet, fid, timeout)
 
     # internals --------------------------------------------------------
     def _next_id(self) -> int:
