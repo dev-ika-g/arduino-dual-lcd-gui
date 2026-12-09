@@ -45,9 +45,9 @@
 
 #define CONTROLLER_ST7796 1  // 1 = ST7796, 0 = ILI9488
 #define TFT_ROTATION 0       // portrait: logical 320x480
-#define INVERT_GRAY 1        // 1 = swap black/white on this LCD (gray -> 255 - gray)
+#define INVERT_GRAY 0        // 1 = swap black/white on this LCD (gray -> 255 - gray)
 #define FLIP_Y 1             // 1 = mirror top-to-bottom so the LCD matches the GUI preview
-#define FLIP_X 0             // 1 = mirror left-to-right
+#define FLIP_X 1             // 1 = mirror left-to-right (needed: panels are mounted upside down)
 
 Arduino_DataBus *bus = new Arduino_HWSPI(TFT_DC, TFT_CS);
 #if CONTROLLER_ST7796

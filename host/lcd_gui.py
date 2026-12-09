@@ -28,6 +28,7 @@ from lcd_protocol import (IMG, LCD_H, LCD_W, SIM_PORTS, LcdError, LcdLink, candi
 PV = 0.75                      # preview pixels per LCD pixel
 SCREENS = ("LCD1", "LCD2")
 EXPECTED_BOARD = {"LCD1": "SPI1", "LCD2": "SPI2"}   # name each firmware reports
+PLANE = {"LCD1": "Image plane", "LCD2": "Fourier plane"}   # role of each LCD in the 4f setup
 ASSIGN_CHOICES = ("LCD1", "LCD2", "None")
 SOURCE_MODES = ("MNIST digit", "Font digit", "Pinhole", "Ring", "Solid", "File")
 AUTO_SEND_DELAY_MS = 300
@@ -308,7 +309,8 @@ class ScreenPanel(ttk.LabelFrame):
     CW, CH = int(LCD_W * PV), int(LCD_H * PV)
 
     def __init__(self, master, app: "App", screen: str):
-        super().__init__(master, text=f"{screen}  ({EXPECTED_BOARD[screen]})", padding=8)
+        super().__init__(master, text=f"{screen} – {PLANE[screen]}  ({EXPECTED_BOARD[screen]})",
+                         padding=8)
         self.app = app
         self.screen = screen
         self.lcd_bg = None          # gray currently on the LCD background (None = unknown)

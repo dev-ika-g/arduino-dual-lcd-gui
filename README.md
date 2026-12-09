@@ -7,8 +7,7 @@ firmware/spi_lcd1/spi_lcd1.ino   -> Mega #1 = LCD1 (3.5" SPI LCD, reports "SPI1"
 firmware/spi_lcd2/spi_lcd2.ino   -> Mega #2 = LCD2 (3.5" SPI LCD, reports "SPI2")
                                     both need "GFX Library for Arduino" (Moon On Our Nation)
                                     INVERT_GRAY 1 near the top swaps black/white on that LCD
-firmware/huga_lcd/, spi_lcd/     older single-board versions (kept for reference)
-firmware/huga_diag/              HUGA pin-mapping diagnostic (no longer needed)
+firmware/old/                    older single-board versions (huga_lcd, spi_lcd), not used by the GUI
 host/lcd_gui.py                  GUI
 host/lcd_protocol.py             serial protocol (LcdLink), usable from your own scripts
 host/render.py                   MNIST / font digit / pinhole / ring / file loaders
@@ -28,7 +27,7 @@ Firmware stays in the Mega's flash memory, so this is only needed again if the `
    a port at a time.
 
 (Old HUGA firmware only: if the HUGA misbehaves, set `#define FAST_BUS 0` in
-`huga_lcd.ino` to switch back to the original, slower `digitalWrite` bus code.)
+`firmware/old/huga_lcd/huga_lcd.ino` to switch back to the original, slower `digitalWrite` bus code.)
 
 ## 2. Python setup
 

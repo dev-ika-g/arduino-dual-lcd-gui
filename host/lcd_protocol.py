@@ -148,7 +148,7 @@ class LcdLink:
             line = self._wait(lambda l: l.startswith("PONG,"), timeout, "PONG")
         except LcdError as exc:
             raise LcdError(f"{self.port}: no reply to PING - board is probably running the "
-                           f"old v1 sketch; upload firmware/huga_lcd or firmware/spi_lcd") from exc
+                           f"old v1 sketch; upload firmware/spi_lcd1 or firmware/spi_lcd2") from exc
         parts = line.split(",")
         board = parts[1] if len(parts) > 1 else "?"
         version = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
