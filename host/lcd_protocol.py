@@ -1,4 +1,4 @@
-"""Serial protocol v3 for the LCD firmware (spi_lcd1_image / spi_lcd2_fourier).
+"""Serial protocol v3-v5 for the LCD firmware (spi_lcd1_image / spi_lcd2_fourier).
 
 Usable on its own from scripts:
 
@@ -7,6 +7,8 @@ Usable on its own from scripts:
         print(lcd.board)                            # "SPI1" or "SPI2" (or "HUGA")
         lcd.fill(255)                               # whole screen white
         lcd.show_image(img28x28, x=104, y=184, scale=3.5, bg_gray=255)
+        lcd.stripes(vertical=True, width=4, gap=4)  # whole-screen stripes (firmware v4)
+        lcd.checker(size=4)                         # whole-screen checkerboard (firmware v5)
 
 Port names "SIM:SPI1" / "SIM:SPI2" open a software simulator instead of a
 real board (see lcd_sim.py), so the GUI can be tried without hardware.
@@ -19,7 +21,9 @@ import time
 import numpy as np
 
 BAUD = 115200
-PROTOCOL_VERSION = 3
+PROTOCOL_VERSION = 3            # oldest firmware the GUI accepts
+STRIPES_VERSION = 4             # firmware needed for the ST (stripes) packet
+CHECKER_VERSION = 5             # firmware needed for the CK (checkerboard) packet
 LCD_W, LCD_H = 320, 480
 IMG = 28
 FLAG_OPAQUE = 0x01
@@ -31,6 +35,18 @@ class LcdError(RuntimeError):
 
 
 # ----------------------------- packets -------------------------------
+def shrink_image(image, side: int) -> np.ndarray:
+    """Area-average a 28x28 image down to side x side (side < 28) for scales below 1.
+
+    Averaging keeps the light that falls in each LCD pixel (as a gray level)
+    instead of dropping whole source pixels.
+    """
+    from PIL import Image
+    arr = np.clip(np.asarray(image), 0, 255).astype(np.uint8)
+    resample = getattr(Image, "Resampling", Image).BOX
+    return np.asarray(Image.fromarray(arr).resize((side, side), resample), dtype=np.uint8)
+
+
 def side_for(scale: float) -> int:
     """On-screen size in LCD pixels of a 28x28 image drawn at `scale` (may be fractional)."""
     return max(1, int(round(IMG * scale)))
@@ -74,6 +90,23 @@ def build_is(frame_id, image, x, y, side, opaque=True, bg_gray=0) -> bytes:
     flags = FLAG_OPAQUE if opaque else 0
     return (b"IS" + _u16(frame_id) + _u16(x) + _u16(y) + _u16(side)
             + bytes([flags, int(bg_gray) & 0xFF]) + _pixels(image))
+
+
+def build_st(frame_id, vertical, width, gap, on=255, off=0) -> bytes:
+    """v4 packet: whole-screen stripes, `width` px of `on` then `gap` px of `off`."""
+    width, gap = int(width), int(gap)
+    if width < 0 or gap < 0 or width + gap == 0 or max(width, gap) > 0xFFFF:
+        raise LcdError(f"bad stripes: width {width}, gap {gap}")
+    return (b"ST" + _u16(frame_id) + bytes([1 if vertical else 0]) + _u16(width) + _u16(gap)
+            + bytes([int(on) & 0xFF, int(off) & 0xFF]))
+
+
+def build_ck(frame_id, size, on=255, off=0) -> bytes:
+    """v5 packet: whole-screen checkerboard of size x size px squares."""
+    size = int(size)
+    if not 1 <= size <= 0xFFFF:
+        raise LcdError(f"bad checker square size: {size}")
+    return b"CK" + _u16(frame_id) + _u16(size) + bytes([int(on) & 0xFF, int(off) & 0xFF])
 
 
 def build_fl(frame_id, gray) -> bytes:
@@ -176,10 +209,42 @@ class LcdLink:
         fid = self._next_id()
         return self._transact(build_fl(fid, gray), fid, timeout)
 
-    def show_image(self, image, x, y, scale, opaque=True, bg_gray=0, timeout=30.0) -> float:
-        """Draw a 28x28 image at any scale (e.g. 3.5). Returns seconds taken."""
+    def stripes(self, vertical: bool, width: int, gap: int, on: int = 255, off: int = 0,
+                timeout: float = 30.0) -> float:
+        """Fill the screen with stripes. Returns seconds taken."""
+        if (self.version or 0) < STRIPES_VERSION:
+            raise LcdError(f"{self.port}: stripes need firmware v{STRIPES_VERSION} "
+                           f"(board has v{self.version}) - re-upload spi_lcd1_image / "
+                           f"spi_lcd2_fourier")
         fid = self._next_id()
-        packet = build_is(fid, image, x, y, side_for(scale), opaque, bg_gray)
+        return self._transact(build_st(fid, vertical, width, gap, on, off), fid, timeout)
+
+    def checker(self, size: int, on: int = 255, off: int = 0, timeout: float = 30.0) -> float:
+        """Fill the screen with a checkerboard. Returns seconds taken."""
+        if (self.version or 0) < CHECKER_VERSION:
+            raise LcdError(f"{self.port}: checkerboard needs firmware v{CHECKER_VERSION} "
+                           f"(board has v{self.version}) - re-upload spi_lcd1_image / "
+                           f"spi_lcd2_fourier")
+        fid = self._next_id()
+        return self._transact(build_ck(fid, size, on, off), fid, timeout)
+
+    def show_image(self, image, x, y, scale, opaque=True, bg_gray=0, timeout=30.0) -> float:
+        """Draw a 28x28 image at any scale (e.g. 3.5 or 0.5). Returns seconds taken.
+
+        Below scale 1 the image is shrunk here (area average) and sent at 1 px per
+        pixel inside a 28x28 block padded with the background (or with zeros,
+        which aren't drawn, when not opaque).
+        """
+        side = side_for(scale)
+        if side < IMG:
+            check_geometry(x, y, side)
+            small = shrink_image(image, side)
+            bx, by = min(x, LCD_W - IMG), min(y, LCD_H - IMG)   # keep the block on screen
+            block = np.full((IMG, IMG), bg_gray if opaque else 0, np.uint8)
+            block[y - by:y - by + side, x - bx:x - bx + side] = small
+            image, x, y, side = block, bx, by, IMG
+        fid = self._next_id()
+        packet = build_is(fid, image, x, y, side, opaque, bg_gray)
         return self._transact(packet, fid, timeout)
 
     # internals --------------------------------------------------------

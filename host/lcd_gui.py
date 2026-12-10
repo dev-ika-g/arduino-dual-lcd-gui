@@ -23,16 +23,20 @@ from PIL import Image, ImageTk
 
 import render
 from lcd_protocol import (IMG, LCD_H, LCD_W, SIM_PORTS, LcdError, LcdLink, candidate_ports,
-                          probe_ports, pyserial_available, serial_ports, side_for)
+                          probe_ports, pyserial_available, serial_ports, shrink_image,
+                          side_for)
 
 PV = 0.75                      # preview pixels per LCD pixel
 SCREENS = ("LCD1", "LCD2")
 EXPECTED_BOARD = {"LCD1": "SPI1", "LCD2": "SPI2"}   # name each firmware reports
 PLANE = {"LCD1": "Image plane", "LCD2": "Fourier plane"}   # role of each LCD in the 4f setup
 ASSIGN_CHOICES = ("LCD1", "LCD2", "None")
-SOURCE_MODES = ("MNIST digit", "Font digit", "Pinhole", "Ring", "Solid", "File")
+SOURCE_MODES = ("MNIST digit", "Font digit", "Pinhole", "Ring", "Solid", "Stripes",
+                "Checkerboard", "File")
+PATTERNS = ("stripes", "checker")       # whole-screen patterns the board draws itself
 AUTO_SEND_DELAY_MS = 300
-SCALE_MIN = 1.0                                   # below 1, source pixels would be dropped
+SCALE_MIN = 0.04                                  # 28 x 0.04 = 1 LCD pixel; below 1 the
+                                                  # image is area-averaged down on the laptop
 SCALE_MAX = int(min(LCD_W, LCD_H) / IMG * 100) / 100   # largest that fits the 320 px width (11.42)
 OK_COLOR, WARN_COLOR, ERR_COLOR, DIM_COLOR = "#1a7f37", "#b35900", "#c62828", "#777777"
 
@@ -124,11 +128,15 @@ class SourcePanel(ttk.LabelFrame):
         self.solid = tk.StringVar(value="black")
         self.solid_gray = tk.IntVar(value=128)
         self.file_path = tk.StringVar(value="")
+        self.stripe_dir = tk.StringVar(value="vertical")
+        self.stripe_width = tk.StringVar(value="10")
+        self.checker_size = tk.StringVar(value="10")
 
         self._build_ui()
         for var in (self.invert, self.digit, self.sample, self.font_digit, self.font_name,
                     self.bold, self.mnist_style, self.radius, self.r_in, self.r_out,
-                    self.cx, self.cy, self.solid, self.solid_gray, self.file_path):
+                    self.cx, self.cy, self.solid, self.solid_gray, self.file_path,
+                    self.stripe_dir, self.stripe_width, self.checker_size):
             var.trace_add("write", lambda *_: self.changed())
         self.mode.trace_add("write", lambda *_: self._mode_changed())
         self.assign.trace_add("write", lambda *_: self._assign_changed())
@@ -192,6 +200,22 @@ class SourcePanel(ttk.LabelFrame):
         ttk.Label(f, textvariable=self.solid_gray, width=4).grid(row=2, column=2, sticky="w")
         ttk.Label(f, text="Fills the whole LCD", foreground=DIM_COLOR).grid(
             row=3, column=0, columnspan=3, sticky="w")
+
+        f = self.frames["Stripes"]
+        ttk.Radiobutton(f, text="Vertical", value="vertical", variable=self.stripe_dir).grid(
+            row=0, column=0, sticky="w")
+        ttk.Radiobutton(f, text="Horizontal", value="horizontal",
+                        variable=self.stripe_dir).grid(row=0, column=1, sticky="w")
+        self._spin(f, "Stripe width (px)", self.stripe_width, 1, LCD_H, 1, 1)
+        ttk.Label(f, text="Equal white and black stripes, in LCD pixels;\nfills the whole LCD "
+                          "(Invert swaps the colours)", foreground=DIM_COLOR).grid(
+            row=2, column=0, columnspan=2, sticky="w")
+
+        f = self.frames["Checkerboard"]
+        self._spin(f, "Square size (px)", self.checker_size, 1, LCD_H, 1, 0)
+        ttk.Label(f, text="White and black squares, in LCD pixels;\nfills the whole LCD "
+                          "(Invert swaps the colours)", foreground=DIM_COLOR).grid(
+            row=1, column=0, columnspan=2, sticky="w")
 
         f = self.frames["File"]
         ttk.Entry(f, textvariable=self.file_path, width=22, state="readonly").grid(
@@ -277,6 +301,20 @@ class SourcePanel(ttk.LabelFrame):
         elif mode == "Solid":
             g = {"black": 0, "white": 255}.get(self.solid.get(), self.solid_gray.get())
             c = render.Content.solid(g)
+        elif mode == "Stripes":
+            w = parse_int(self.stripe_width, 0)
+            if w < 1:
+                raise NotReady("Enter a stripe width (1 px or more)")
+            vertical = self.stripe_dir.get() == "vertical"
+            c = render.Content.stripes(vertical, w, w)          # gap = width: uniform
+            span, axis = (LCD_W, "width") if vertical else (LCD_H, "height")
+            note = f"Period {2 * w} px ({span / (2 * w):g} per screen {axis})"
+        elif mode == "Checkerboard":
+            n = parse_int(self.checker_size, 0)
+            if n < 1:
+                raise NotReady("Enter a square size (1 px or more)")
+            c = render.Content.checker(n)
+            note = f"{LCD_W / n:g} x {LCD_H / n:g} squares"
         else:  # File
             path = self.file_path.get()
             if not path:
@@ -298,6 +336,8 @@ class SourcePanel(ttk.LabelFrame):
             return
         if c.kind == "solid":
             img = Image.new("L", (112, 112), c.gray)
+        elif c.kind in PATTERNS:                     # top-left 112x112 px of the screen
+            img = Image.fromarray(c.screen_array(LCD_W, LCD_H)[:112, :112])
         else:
             img = Image.fromarray(c.array).resize((112, 112), render._RS.NEAREST)
         self._photo = ImageTk.PhotoImage(img)
@@ -327,6 +367,8 @@ class ScreenPanel(ttk.LabelFrame):
         self.scale = tk.StringVar(value="4")
         self.bg = tk.StringVar(value="black")
         self.transparent = tk.BooleanVar(value=False)
+        self.locked = tk.BooleanVar(value=False)
+        self.anchor = None          # (cx, cy) in LCD px the image stays centred on, when locked
 
         self._build_ui()
         for var in (self.x, self.y, self.scale):
@@ -357,15 +399,25 @@ class ScreenPanel(ttk.LabelFrame):
 
         pos = ttk.Frame(self)
         pos.pack(fill="x")
+        self.spins = {}
         for label, var, lo, hi, inc, fmt in (("X", self.x, 0, LCD_W, 1, "%.0f"),
                                              ("Y", self.y, 0, LCD_H, 1, "%.0f"),
                                              ("Scale", self.scale, SCALE_MIN, SCALE_MAX, 0.1,
                                               "%.2f")):
             ttk.Label(pos, text=label).pack(side="left")
-            ttk.Spinbox(pos, textvariable=var, from_=lo, to=hi, increment=inc,
-                        width=5 if label == "Scale" else 4, format=fmt).pack(
-                side="left", padx=(2, 6))
-        ttk.Button(pos, text="Centre", width=7, command=self.center).pack(side="left")
+            self.spins[label] = ttk.Spinbox(pos, textvariable=var, from_=lo, to=hi,
+                                            increment=inc, width=5 if label == "Scale" else 4,
+                                            format=fmt)
+            self.spins[label].pack(side="left", padx=(2, 6))
+        self.center_btn = ttk.Button(pos, text="Centre", width=7, command=self.center)
+        self.center_btn.pack(side="left")
+
+        lockf = ttk.Frame(self)
+        lockf.pack(fill="x", pady=(4, 0))
+        ttk.Checkbutton(lockf, text="Lock centre (beam spot)", variable=self.locked,
+                        command=self._lock_toggled).pack(side="left")
+        self.lock_label = ttk.Label(lockf, text="", foreground=DIM_COLOR)
+        self.lock_label.pack(side="left", padx=6)
 
         bgf = ttk.Frame(self)
         bgf.pack(fill="x", pady=(4, 0))
@@ -386,8 +438,12 @@ class ScreenPanel(ttk.LabelFrame):
     def geometry(self) -> Geometry:
         s = round(min(max(parse_float(self.scale, 1.0), SCALE_MIN), SCALE_MAX), 2)
         side = side_for(s)
-        x = min(max(parse_int(self.x), 0), LCD_W - side)
-        y = min(max(parse_int(self.y), 0), LCD_H - side)
+        if self.anchor is not None:               # locked: stay centred on the beam spot
+            x, y = int(round(self.anchor[0] - side / 2)), int(round(self.anchor[1] - side / 2))
+        else:
+            x, y = parse_int(self.x), parse_int(self.y)
+        x = min(max(x, 0), LCD_W - side)
+        y = min(max(y, 0), LCD_H - side)
         bg = 255 if self.bg.get() == "white" else 0
         return Geometry(x, y, s, side, bg, not self.transparent.get())
 
@@ -413,11 +469,33 @@ class ScreenPanel(ttk.LabelFrame):
             return
         self.app.position_changed(self.screen)
 
+    def _lock_toggled(self) -> None:
+        if self.locked.get():
+            g = self.geometry()
+            self.anchor = (g.x + g.side / 2, g.y + g.side / 2)
+            self.app.log(f"{self.screen}: centre locked at "
+                         f"({self.anchor[0]:g}, {self.anchor[1]:g}) LCD px")
+        else:
+            self.anchor = None
+            self.app.log(f"{self.screen}: centre unlocked")
+        state = "disabled" if self.anchor else "normal"
+        for w in (self.spins["X"], self.spins["Y"], self.center_btn):
+            w.configure(state=state)
+        self.canvas.configure(cursor="arrow" if self.anchor else "fleur")
+        self.lock_label.configure(
+            text=f"at ({self.anchor[0]:g}, {self.anchor[1]:g})" if self.anchor else "")
+        self._position_changed()
+
     def center(self) -> None:
+        if self.anchor is not None:
+            return
         side = self.geometry().side
         self.set_position((LCD_W - side) // 2, (LCD_H - side) // 2)
 
     def _on_press(self, event) -> None:
+        if self.anchor is not None:               # locked: no dragging
+            self._drag = None
+            return
         g = self.geometry()
         side = g.side
         lx, ly = event.x / PV, event.y / PV
@@ -445,6 +523,15 @@ class ScreenPanel(ttk.LabelFrame):
         if content is not None and content.kind == "solid":
             cv.configure(bg=gray_hex(content.gray))
             self.showing.configure(text=f"Showing: {source_title} – {content.label}")
+            self._draw_anchor()
+            return
+        if content is not None and content.kind in PATTERNS:
+            # Preview is scaled by PV, so very fine patterns may look uneven here.
+            full = Image.fromarray(content.screen_array(LCD_W, LCD_H))
+            self._photo = ImageTk.PhotoImage(full.resize((self.CW, self.CH), render._RS.BOX))
+            cv.create_image(0, 0, image=self._photo, anchor="nw")
+            self.showing.configure(text=f"Showing: {source_title} – {content.label}")
+            self._draw_anchor()
             return
         cv.configure(bg=gray_hex(g.bg))
         if content is None:
@@ -453,8 +540,11 @@ class ScreenPanel(ttk.LabelFrame):
                            text="Nothing assigned\n(sending shows the background)",
                            justify="center")
             self.showing.configure(text="Showing: nothing")
+            self._draw_anchor()
             return
         arr = content.array
+        if g.side < IMG:                          # same area-average the board will get
+            arr = shrink_image(arr, g.side)
         if not g.opaque:
             arr = np.where(arr == 0, g.bg, arr).astype(np.uint8)
         side = max(1, int(round(g.side * PV)))
@@ -466,6 +556,18 @@ class ScreenPanel(ttk.LabelFrame):
         self.showing.configure(
             text=f"Showing: {source_title} – {content.label}   "
                  f"({g.x},{g.y}) ×{g.scale:g} = {g.side}px")
+        self._draw_anchor()
+
+    def _draw_anchor(self) -> None:
+        """Mark the locked beam spot with a red crosshair."""
+        if self.anchor is None:
+            return
+        cx, cy, r = self.anchor[0] * PV, self.anchor[1] * PV, 7
+        for dash in ((), (2, 2)):                 # solid + dashed so it shows on any gray
+            colour = "#ff3b30" if not dash else "#ffffff"
+            self.canvas.create_line(cx - r, cy, cx + r, cy, fill=colour, dash=dash)
+            self.canvas.create_line(cx, cy - r, cx, cy + r, fill=colour, dash=dash)
+        self.canvas.create_oval(cx - 3, cy - 3, cx + 3, cy + 3, outline="#ff3b30")
 
     def set_conn_status(self, text, color) -> None:
         self.conn_status.configure(text=text, foreground=color)
@@ -594,6 +696,8 @@ class App(tk.Tk):
             return ("none", g.bg)
         if c.kind == "solid":
             return ("solid", c.gray)
+        if c.kind in PATTERNS:
+            return c.key
         return ("image", c.key, g.x, g.y, g.side, g.bg, g.opaque)
 
     def refresh_screen(self, screen) -> None:
@@ -830,6 +934,15 @@ class App(tk.Tk):
             what = "background " + ("white" if g.bg else "black")
         elif content.kind == "solid":
             steps, new_bg = [lambda: link.fill(content.gray)], content.gray
+            what = content.label
+        elif content.kind == "stripes":
+            steps = [lambda: link.stripes(content.vertical, content.width, content.gap,
+                                          content.on, content.off)]
+            new_bg = None          # screen isn't one colour: next image must refill first
+            what = content.label
+        elif content.kind == "checker":
+            steps = [lambda: link.checker(content.size, content.on, content.off)]
+            new_bg = None
             what = content.label
         else:
             steps = [] if known_bg == g.bg else [lambda: link.fill(g.bg)]

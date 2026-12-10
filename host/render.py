@@ -32,6 +32,9 @@ class Content:
         elif kind == "solid":
             self.array = None
             self.key = f"solid{self.gray}"
+        elif kind in ("stripes", "checker"):
+            self.array = None
+            self.key = None                  # set by Content.stripes() / checker()
         else:
             raise ValueError(kind)
 
@@ -45,9 +48,47 @@ class Content:
         name = {0: "black", 255: "white"}.get(g, f"gray {g}")
         return cls("solid", label or f"Solid {name}", gray=g)
 
+    @classmethod
+    def stripes(cls, vertical: bool, width: int, gap: int, on: int = 255, off: int = 0):
+        """Whole-screen stripes: `width` px of gray `on`, then `gap` px of gray `off`."""
+        width, gap = int(width), int(gap)
+        if width < 0 or gap < 0 or width + gap == 0:
+            raise ValueError("stripe width + gap must be at least 1 px")
+        size = f"{width} px" if gap == width else f"{width} px / gap {gap} px"
+        c = cls("stripes", f"{'Vertical' if vertical else 'Horizontal'} stripes {size}")
+        c.vertical, c.width, c.gap, c.on, c.off = bool(vertical), width, gap, int(on), int(off)
+        c.key = ("stripes", c.vertical, width, gap, c.on, c.off)
+        return c
+
+    @classmethod
+    def checker(cls, size: int, on: int = 255, off: int = 0):
+        """Whole-screen checkerboard of size x size px squares, `on` at the top-left."""
+        size = int(size)
+        if size < 1:
+            raise ValueError("checker square size must be at least 1 px")
+        c = cls("checker", f"Checkerboard {size} px")
+        c.size, c.on, c.off = size, int(on), int(off)
+        c.key = ("checker", size, c.on, c.off)
+        return c
+
+    def screen_array(self, w: int = 320, h: int = 480) -> np.ndarray:
+        """The full h x w screen this content produces (stripes / checker only)."""
+        if self.kind == "checker":
+            yy, xx = np.indices((h, w))
+            odd = ((yy // self.size + xx // self.size) & 1).astype(bool)
+            return np.where(odd, self.off, self.on).astype(np.uint8)
+        n = w if self.vertical else h
+        band = np.where(np.arange(n) % (self.width + self.gap) < self.width, self.on, self.off)
+        band = band.astype(np.uint8)
+        return np.tile(band, (h, 1)) if self.vertical else np.tile(band[:, None], (1, w))
+
     def inverted(self) -> "Content":
         if self.kind == "solid":
             return Content.solid(255 - self.gray)
+        if self.kind == "stripes":
+            return Content.stripes(self.vertical, self.width, self.gap, self.off, self.on)
+        if self.kind == "checker":
+            return Content.checker(self.size, self.off, self.on)
         return Content.image(255 - self.array, self.label + " (inverted)")
 
 

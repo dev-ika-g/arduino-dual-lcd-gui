@@ -58,7 +58,7 @@ Bring-up test for a single board, before using the GUI:
 python lcd_test.py /dev/cu.usbmodemXXXX     # or SIM:SPI1
 ```
 
-## Protocol v3 (both boards)
+## Protocol v5 (both boards)
 
 | Packet | Bytes | Effect |
 |---|---|---|
@@ -66,7 +66,9 @@ python lcd_test.py /dev/cu.usbmodemXXXX     # or SIM:SPI1
 | `IM` | id:u16 x:u16 y:u16 scale:u8 flags:u8 bg:u8 + 784 px | image; flags bit0 = draw zeros; bg = erase colour |
 | `IS` | id:u16 x:u16 y:u16 side:u16 flags:u8 bg:u8 + 784 px | like `IM` but drawn side×side px, so any scale (3.5 → 98 px); used by the GUI |
 | `FL` | id:u16 gray:u8 | fill the whole screen |
-| `PING\n` | text | `PONG,<SPI1 or SPI2>,3` |
+| `ST` | id:u16 dir:u8 width:u16 gap:u16 on:u8 off:u8 | whole-screen stripes: `width` px of `on`, `gap` px of `off`, repeating; dir 0 = horizontal, 1 = vertical (v4) |
+| `CK` | id:u16 size:u16 on:u8 off:u8 | whole-screen checkerboard of size×size px squares, `on` at top-left (v5) |
+| `PING\n` | text | `PONG,<SPI1 or SPI2>,5` |
 | `NEXT,<id>\n` | text | `NEXT_OK,<id>` (keeps the old pinhole script working) |
 
 Replies: `ARDUINO_READY`, `DISPLAYED,<id>`, `ERROR,<reason>[,<id>]`. The board accepts the
